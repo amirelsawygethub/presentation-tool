@@ -84,6 +84,10 @@
                     <span>Shorten Link</span>
                 </button>
 
+                <button type="button" id="downloadTraineeBtn" title="Download standalone trainee HTML file" class="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600/90 hover:bg-amber-500 active:bg-amber-700 text-white text-xs sm:text-sm font-medium transition">
+                    <span>Trainee HTML</span>
+                </button>
+
                 <button type="button" id="webShareBtn" class="hidden inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-medium transition">
                     <span>Share...</span>
                 </button>
@@ -190,6 +194,7 @@
             const linkTypeBadge = document.getElementById('linkTypeBadge');
             const copyLinkBtn = document.getElementById('copyLinkBtn');
             const shortenLinkBtn = document.getElementById('shortenLinkBtn');
+            const downloadTraineeBtn = document.getElementById('downloadTraineeBtn');
             const webShareBtn = document.getElementById('webShareBtn');
             const floatingDock = document.getElementById('floatingDock');
             const floatingCopyBtn = document.getElementById('floatingCopyBtn');
@@ -284,12 +289,95 @@
             }
 
             /**
+             * Compresses a UTF-8 string using browser Gzip (CompressionStream) when supported,
+             * returning a URL-safe Base64 string and whether Gzip compression was used.
+             * @param {string} str
+             * @returns {Promise<{payload: string, compressed: boolean}>}
+             */
+            async function compressDeckPayload(str) {
+                const rawBytes = new TextEncoder().encode(str);
+                if (typeof CompressionStream !== 'undefined') {
+                    try {
+                        const cs = new CompressionStream('gzip');
+                        const writer = cs.writable.getWriter();
+                        writer.write(rawBytes);
+                        writer.close();
+                        const compressedBuf = await new Response(cs.readable).arrayBuffer();
+                        const compBytes = new Uint8Array(compressedBuf);
+                        let binary = '';
+                        const chunkSize = 0x8000;
+                        for (let i = 0; i < compBytes.length; i += chunkSize) {
+                            binary += String.fromCharCode.apply(null, compBytes.subarray(i, i + chunkSize));
+                        }
+                        const b64url = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+                        if (b64url.length < encodeBase64Url(str).length) {
+                            return { payload: b64url, compressed: true };
+                        }
+                    } catch (gzipErr) {
+                        console.warn('Gzip compression fallback to plain Base64URL:', gzipErr);
+                    }
+                }
+                return { payload: encodeBase64Url(str), compressed: false };
+            }
+
+            /**
+             * Decompresses a Gzip-compressed URL-safe Base64 string back into a UTF-8 string.
+             * @param {string} b64url
+             * @returns {Promise<string>}
+             */
+            async function decompressDeckPayload(b64url) {
+                if (typeof DecompressionStream === 'undefined') {
+                    throw new Error('DecompressionStream is not supported in this browser');
+                }
+                const padded = b64url.replace(/-/g, '+').replace(/_/g, '/');
+                const padLen = (4 - (padded.length % 4)) % 4;
+                const binary = atob(padded + '='.repeat(padLen));
+                const bytes = new Uint8Array(binary.length);
+                for (let i = 0; i < binary.length; i++) {
+                    bytes[i] = binary.charCodeAt(i);
+                }
+                const ds = new DecompressionStream('gzip');
+                const writer = ds.writable.getWriter();
+                writer.write(bytes);
+                writer.close();
+                const text = await new Response(ds.readable).text();
+                return text;
+            }
+
+            /**
+             * Downloads a standalone trainee HTML file so large decks (like 200k+ char links)
+             * can be shared cleanly without URL length limits.
+             */
+            function downloadTraineeHtml() {
+                try {
+                    if (!currentHtmlContent) {
+                        showToast('Upload a presentation first before downloading a trainee file.', 'warning');
+                        return;
+                    }
+                    const blob = new Blob([currentHtmlContent], { type: 'text/html;charset=utf-8' });
+                    const blobUrl = URL.createObjectURL(blob);
+                    const anchor = document.createElement('a');
+                    const cleanBase = (currentFileName || 'presentation.html').replace(/\.html?$/i, '');
+                    anchor.href = blobUrl;
+                    anchor.download = `${cleanBase}-trainee.html`;
+                    document.body.appendChild(anchor);
+                    anchor.click();
+                    document.body.removeChild(anchor);
+                    setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+                    showToast(`Downloaded "${anchor.download}" for easy sharing with trainees.`, 'success');
+                } catch (err) {
+                    console.error('Trainee HTML download error:', err);
+                    showToast('Could not download the trainee HTML file.', 'error');
+                }
+            }
+
+            /**
              * Renders an HTML presentation inside the full-screen stage iframe and updates UI state.
              * @param {string} htmlContent
              * @param {string} fileName
              * @param {boolean} viewerOnly
              */
-            function launchPresentation(htmlContent, fileName, viewerOnly) {
+            async function launchPresentation(htmlContent, fileName, viewerOnly) {
                 try {
                     if (!htmlContent || typeof htmlContent !== 'string') {
                         showToast('The selected file appears to be empty.', 'warning');
@@ -319,7 +407,12 @@
                         exitStageBtn.classList.remove('hidden');
                     }
 
-                    const traineeUrl = buildTraineeUrl(htmlContent, currentFileName);
+                    const { payload, compressed } = await compressDeckPayload(htmlContent);
+                    const encodedName = encodeURIComponent(currentFileName);
+                    const baseHref = window.location.href.split('#')[0];
+                    const hashKey = compressed ? 'gz' : 'deck';
+                    const traineeUrl = `${baseHref}#mode=view&name=${encodedName}&${hashKey}=${payload}`;
+
                     shareUrlInput.value = traineeUrl;
                     copyLinkBtn.querySelector('span').textContent = 'Copy Link';
                     floatingCopyLabel.textContent = 'Copy Trainee Link';
@@ -332,8 +425,10 @@
                         linkTypeBadge.textContent = `Interactive Viewer Only (${traineeUrl.length.toLocaleString()} chars)`;
                     }
 
-                    if (traineeUrl.length > 12000) {
-                        showToast(`"${currentFileName}" launched (${traineeUrl.length.toLocaleString()} chars). Click "Shorten Link" or host on HTTPS if needed.`, 'warning');
+                    if (traineeUrl.length > 25000) {
+                        showToast(`"${currentFileName}" is large (${traineeUrl.length.toLocaleString()} chars). Use "Trainee HTML" to share without URL limits.`, 'warning');
+                    } else if (traineeUrl.length > 12000) {
+                        showToast(`"${currentFileName}" launched (${traineeUrl.length.toLocaleString()} chars). Click "Shorten Link" or use "Trainee HTML" if needed.`, 'warning');
                     } else {
                         showToast(`"${currentFileName}" launched in full-screen stage mode.`, 'success');
                     }
@@ -446,7 +541,7 @@
                     return;
                 }
                 if (rawUrl.length > 30000) {
-                    showToast('This URL is too large for public URL shorteners. Try a smaller deck or host the file directly.', 'warning');
+                    showToast('This URL is too large for public URL shorteners. Click "Trainee HTML" to share the file directly.', 'warning');
                     return;
                 }
 
@@ -504,9 +599,10 @@
             }
 
             /**
-             * Checks the URL hash on page load for `#mode=view&deck=...` and opens trainee mode if present.
+             * Checks the URL hash on page load for `#mode=view&deck=...` or `#mode=view&gz=...`
+             * and opens trainee mode if present.
              */
-            function checkUrlHashOnLoad() {
+            async function checkUrlHashOnLoad() {
                 try {
                     const hash = window.location.hash || '';
                     if (!hash.startsWith('#')) return;
@@ -514,10 +610,13 @@
                     const params = new URLSearchParams(hash.slice(1));
                     const mode = params.get('mode');
                     const encodedDeck = params.get('deck');
+                    const compressedDeck = params.get('gz');
                     const rawName = params.get('name');
 
-                    if (mode === 'view' && encodedDeck) {
-                        const decodedHtml = decodeBase64Url(encodedDeck);
+                    if (mode === 'view' && (compressedDeck || encodedDeck)) {
+                        const decodedHtml = compressedDeck
+                            ? await decompressDeckPayload(compressedDeck)
+                            : decodeBase64Url(encodedDeck);
                         const decodedName = rawName ? decodeURIComponent(rawName) : 'trainee-deck.html';
                         launchPresentation(decodedHtml, decodedName, true);
                     }
@@ -650,6 +749,9 @@
 
             copyLinkBtn.addEventListener('click', copyShareLink);
             shortenLinkBtn.addEventListener('click', shortenShareLink);
+            if (downloadTraineeBtn) {
+                downloadTraineeBtn.addEventListener('click', downloadTraineeHtml);
+            }
             floatingCopyBtn.addEventListener('click', () => {
                 copyShareLink();
             });
