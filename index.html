@@ -520,7 +520,9 @@
 
             /**
              * Attempts to shorten a hosted http/https trainee link using is.gd,
-             * falling back to TinyURL if is.gd fails or is unavailable.
+             * falling back to TinyURL if is.gd fails or is unavailable, or providing
+             * an immediate local blob/HTML share fallback when the URL exceeds
+             * public shortener limits.
              */
             async function shortenShareLink() {
                 const rawUrl = shareUrlInput && shareUrlInput.value ? shareUrlInput.value.trim() : '';
@@ -532,6 +534,11 @@
                     showToast('Host this app on an https:// site first before using Shorten Link.', 'warning');
                     return;
                 }
+                if (/^blob:/i.test(rawUrl)) {
+                    copyShareLink();
+                    showToast('Already using a compact local link—copied to clipboard!', 'success');
+                    return;
+                }
                 if (!/^https?:\/\//i.test(rawUrl)) {
                     showToast('Shorten Link requires a standard http:// or https:// URL.', 'warning');
                     return;
@@ -541,7 +548,29 @@
                     return;
                 }
                 if (rawUrl.length > 30000) {
-                    showToast('This URL is too large for public URL shorteners. Click "Trainee HTML" to share the file directly.', 'warning');
+                    // For large decks (e.g., 200k+ chars), external URL shorteners reject the payload.
+                    // Provide a short blob: viewer link for this browser session AND download the standalone trainee HTML.
+                    try {
+                        if (currentHtmlContent) {
+                            const blob = new Blob([currentHtmlContent], { type: 'text/html;charset=utf-8' });
+                            const shortBlobUrl = URL.createObjectURL(blob);
+                            shareUrlInput.value = shortBlobUrl;
+                            if (linkTypeBadge) {
+                                linkTypeBadge.textContent = `Session Link (${shortBlobUrl.length} chars)`;
+                            }
+                            copyShareLink();
+                            downloadTraineeHtml();
+                            showToast(
+                                `Deck is ${rawUrl.length.toLocaleString()} chars (too big for URL shorteners). Copied a short session link and downloaded Trainee HTML for sharing.`,
+                                'warning'
+                            );
+                            return;
+                        }
+                    } catch (fallbackErr) {
+                        console.warn('Local short link fallback failed:', fallbackErr);
+                    }
+                    downloadTraineeHtml();
+                    showToast('This URL is too large for public URL shorteners. Downloaded Trainee HTML so you can share the file directly.', 'warning');
                     return;
                 }
 
